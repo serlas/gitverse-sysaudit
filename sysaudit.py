@@ -1,5 +1,6 @@
 import argparse
 import os
+import stat
 import hashlib
 import time
 import subprocess
@@ -11,8 +12,6 @@ import fnmatch
 
 logger = logging.getLogger("sysaudit")
 logger.setLevel(logging.INFO)
-handler = SysLogHandler(address='/dev/log')
-logger.addHandler(handler)
 
 severity_levels = {
     '/etc/sudoers': 'HIGH',
@@ -102,26 +101,50 @@ def drift_check(repo_path, baseline='main'):
     print("Drift files:")
     print(output)
 
+def _raise_walk_error(error):
+    # os.walk otherwise silently reports missing/unreadable trees as clean.
+    raise error
+
+
+def _empty_password(path):
+    empty = False
+    with open(path, "rb") as entries:
+        for number, line in enumerate(entries, 1):
+            line = line.rstrip(b"\r\n")
+            if not line:
+                continue
+            fields = line.split(b":")
+            if len(fields) != 9 or not fields[0]:
+                raise ValueError(f"{path}:{number}: invalid shadow record")
+            if not fields[1]:
+                empty = True
+    return empty
+
+
 def compliance_report(dirs, output_file=None):
     issues = []
     for d in dirs:
-        for root, _, files in os.walk(d):
-            for f in files:
+        if not stat.S_ISDIR(os.lstat(d.rstrip(os.sep) or os.sep).st_mode):
+            raise ValueError(f"{d}: expected a directory, not a file or symbolic link")
+        for root, subdirs, files in os.walk(d, onerror=_raise_walk_error, followlinks=False):
+            subdirs.sort()
+            for f in sorted(files):
                 path = os.path.join(root, f)
-                st = os.stat(path)
-                if st.st_mode & 0o002:
+                mode = os.lstat(path).st_mode
+                if not stat.S_ISREG(mode):
+                    continue
+                if mode & stat.S_IWOTH:
                     issues.append({"severity": "HIGH", "desc": "World-writable file", "path": path})
-                if st.st_mode & 0o4000:
+                if mode & stat.S_ISUID:
                     issues.append({"severity": "MEDIUM", "desc": "SUID file", "path": path})
-                if 'shadow' in path:
-                    with open(path, 'r') as shadow:
-                        if any(line.split(':')[1] == '' for line in shadow):
-                            issues.append({"severity": "HIGH", "desc": "Empty password", "path": path})
+                if f == "shadow" and _empty_password(path):
+                    issues.append({"severity": "HIGH", "desc": "Empty password", "path": path})
     if output_file:
-        with open(output_file, 'w') as f:
+        with open(output_file, 'w', encoding='utf-8') as f:
             json.dump(issues, f, indent=4)
     else:
         print(json.dumps(issues, indent=4))
+
 
 def rollback(repo_path, commit, path):
     os.chdir(repo_path)
@@ -159,7 +182,7 @@ if __name__ == "__main__":
     comp_p = subparsers.add_parser("compliance-report")
     comp_p.add_argument("--watch", action='append', required=True)
     comp_p.add_argument("--output", default=None)
-    comp_p.add_argument("--format", default="json")
+    comp_p.add_argument("--format", choices=("json",), default="json")
 
     roll_p = subparsers.add_parser("rollback")
     roll_p.add_argument("--repo", required=True)
@@ -171,11 +194,15 @@ if __name__ == "__main__":
     if args.command == "init":
         init_repo(args.repo, args.baseline)
     elif args.command == "monitor":
+        logger.addHandler(SysLogHandler(address='/dev/log'))
         blacklist = load_blacklist(args.config)
         monitor(args.watch, args.repo, blacklist, gpg_sign=args.gpg)
     elif args.command == "drift-check":
         drift_check(args.repo, args.baseline)
     elif args.command == "compliance-report":
-        compliance_report(args.watch, args.output)
+        try:
+            compliance_report(args.watch, args.output)
+        except (OSError, ValueError) as error:
+            comp_p.exit(1, f"compliance-report: {error}\n")
     elif args.command == "rollback":
         rollback(args.repo, args.commit, args.path)
